@@ -1,0 +1,49 @@
+name: nimbus-hw3
+x-service: &svc
+  image: nimbus-hw3:1
+  build: .
+  env_file: .env
+  volumes:
+    - ./reports:/app/reports
+  depends_on:
+    db:
+      condition: service_healthy
+services:
+  db:
+    image: pgvector/pgvector:0.8.1-pg16
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  llm:
+    profiles: [gpu]
+    image: vllm/vllm-openai:v0.33.0
+    gpus: all
+    shm_size: 1gb
+    environment:
+      HF_HUB_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+    volumes:
+      - ./model:/model:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 60
+    command: ["--model","/model","--served-model-name","Qwen2.5-3B-Instruct-AWQ","--max-model-len","4096","--max-num-seqs","8","--gpu-memory-utilization","0.62","--enforce-eager","--dtype","half"]
+  domain:
+    <<: *svc
+    command: uvicorn domain:app --host 0.0.0.0 --port 8001
+  agent:
+    <<: *svc
+    ports: ["127.0.0.1:18080:8000"]
+    environment:
+      CONFIG: ${CONFIG:-baseline}
+    command: uvicorn agent:app --host 0.0.0.0 --port 8000
+volumes:
+  pgdata: {}
