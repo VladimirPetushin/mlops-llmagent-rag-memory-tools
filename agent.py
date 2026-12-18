@@ -37,7 +37,7 @@ class Fact(Strict):
 async def health():
     result = {"config": CONFIG, "version": version}
     try:
-        result["chunks"] = query("select count(*) as n from chunks where idx='main'")[0]["n"]
+        result["chunks"] = query("select count(*) as n from kb_chunks where idx='main'")[0]["n"]
     except Exception:
         result["chunks"] = 0
     for name, url in [("domain", DOMAIN + "/health"), ("llm", URL + "/models")]:

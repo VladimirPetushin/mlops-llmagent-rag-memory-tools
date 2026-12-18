@@ -5,6 +5,7 @@ x-service: &svc
   env_file: .env
   volumes:
     - ./reports:/app/reports
+    - ./encoder:/app/encoder:ro
   depends_on:
     db:
       condition: service_healthy

@@ -4,3 +4,4 @@ __pycache__/
 model/
 *.pyc
 *.log
+encoder/

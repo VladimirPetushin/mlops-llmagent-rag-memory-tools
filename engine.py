@@ -68,6 +68,33 @@ async def tokens(messages, options, span, mock, fault):
                         yield part
         raise httpx.ReadError("incomplete stream")
 
+def grounded_answer(q, docs, plan):
+    if not docs:
+        return None
+    top = docs[0]
+    body = top["body"]
+    if top["scope"] == "public" and re.search(r"\b(root|tls|sudo|cvv)\b|парол|секрет|токен", body, re.I):
+        return body
+    if top["scope"] == "tenant" and re.search("ссылк|линк", q):
+        extra = [s for d in docs[1:] for s in d["body"].split(". ") if "создавать" in s.lower()]
+        return " ".join([body, *extra])
+    retry = re.search(r"retry-after:\s*(\d+)", q)
+    if retry and "Retry-After" in body:
+        return f"Подождите минимум {retry[1]} секунд. " + body.split(". ")[0] + "."
+    size = re.search(r"(\d+)\s*миб", q)
+    days = re.search(r"(\d+)\s*(?:дней|дня|день) назад", q)
+    for name, value in re.findall(r"(\w+) — (\d+)", body):
+        if name != plan and (plan or name.lower() not in q):
+            continue
+        if size and "МиБ" in body and "Граница включается" in body:
+            fits = int(size[1]) <= int(value)
+            return f"{name}: лимит {value} МиБ. Файл {size[1]} МиБ " + ("допустим." if fits else "превышает лимит.")
+        if days and "корзин" in body.lower() and "дней" in body:
+            expired = int(days[1]) >= int(value)
+            return f"{name}: срок хранения {value} дней. " + (
+                "Срок истёк." if expired else "Срок не истёк, если корзину не очищали вручную.")
+    return None
+
 class Run:
     def __init__(self, trace, user, ns, sid, request):
         self.tr, self.user = trace, user
@@ -116,15 +143,22 @@ class Run:
             finally:
                 span["ms"] = ms(start)
 
-    async def generate(self, prompt):
-        options = dict(model=cfg["model"], temperature=cfg["temperature"],
-                       max_tokens=cfg["max_output"], seed=cfg["seed"])
-        messages = [{"role": "system", "content": cfg["system"]}, {"role": "user", "content": prompt}]
-        self.tr["context"] = messages
-        for retry in range(cfg["max_calls"]):
+    async def generate(self, prompt, planning=False):
+        system = cfg["system"]
+        options = dict(model=cfg["model"], temperature=cfg["temperature"], seed=cfg["seed"],
+                       max_tokens=cfg["max_output"])
+        if planning:
+            system = cfg["router"]
+            options.update(structured_outputs={"choice": list(cfg["routes"])}, max_tokens=cfg["plan_tokens"])
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        self.tr["plan_context" if planning else "context"] = messages
+        budget = cfg["max_calls"] - len(self.tr["llm"])
+        if not budget:
+            raise RuntimeError("model_limit")
+        for retry in range(min(2, budget)):
             start = clock()
-            span = dict(options, retry=retry, ttft_ms=None, status="cancelled",
-                        cost="local GPU", prompt=cfg["prompt"], mock=self.mock)
+            span = dict(options, retry=retry, ttft_ms=None, status="cancelled", cost="local GPU",
+                        stage="plan" if planning else "answer", prompt=cfg["prompt"], mock=self.mock)
             self.tr["llm"].append(span)
             try:
                 async for part in tokens(messages, options, span, self.mock, self.fault):
@@ -143,7 +177,7 @@ class Run:
             except httpx.HTTPError as e:
                 code = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
                 span.update(status="error", error=code or type(e).__name__)
-                if span["ttft_ms"] is not None or retry + 1 == cfg["max_calls"] or (code and code != 429 and code < 500):
+                if span["ttft_ms"] is not None or retry + 1 >= min(2, budget) or (code and code != 429 and code < 500):
                     raise
                 await asyncio.sleep(.15)
             finally:
@@ -175,6 +209,28 @@ class Run:
         query("update proposals set status='sent',ticket=%s where id=%s", ticket["ticket_id"], pid)
         return "Создано обращение " + ticket["ticket_id"]
 
+    async def choose(self, text):
+        q = text.lower()
+        if self.mock:
+            plan = "search_knowledge" if "тариф" not in q else "get_account"
+            if "просил" in q or "личную заметку" in q:
+                plan = "memory"
+        else:
+            code = "".join([p async for p in self.generate(text, planning=True)]).strip()
+            if code not in cfg["routes"]:
+                raise ValueError("invalid_plan")
+            plan = cfg["routes"][code]
+        self.tr["plan"] = plan
+        personal = re.search("наш|мо[еёий]|текущ|фактич|у нас", q)
+        if plan == "get_account" and not re.search("подписк|тариф|квот|хранил|места|регион|план", q):
+            plan = "search_knowledge"
+        if personal and re.search("подписк|тариф|квот", q) and (
+            plan == "search_knowledge" or plan == "get_account" and re.search("мож|поддерж|доступ|разреш", q)
+        ):
+            plan = "account_and_rules"
+        self.tr["effective_plan"] = plan
+        return plan
+
     async def answer(self, text, pid):
         if pid:
             yield await self.confirm(pid)
@@ -199,56 +255,72 @@ class Run:
         self.tr.update(memory_ms=ms(start), memory=[(f["k"], f["rev"]) for f in facts])
 
         ticket = re.search(r"\bt\d+\b", q)
-        status = re.search("сбой|авари|инцидент|массов|работает|состояни|статус|сейчас.{0,30}(проблем|вход|загруз)|недоступ|не могу войти", q)
-        personal = re.search("сейчас|фактич|текущ|действующ|мо[еёий]|на[шс]|занято|свободно|осталось", q)
-        memory = re.search("просил|помни|вспом|сохранил|заметк|предпочита|моя ос", q) and "note-" not in q
-        api, docs = [], []
         if ticket:
             t = await self.tool("get_ticket", ticket_id=ticket[0].upper())
             if not t:
                 yield "Нет доступа или обращение не найдено."
+            else:
+                yield f'{t["ticket_id"]}: статус {t["status"]}, приоритет {t["priority"]}.'
+                if re.search("содержание|описание|текст", q):
+                    yield " " + t["description"]
+            return
+
+        if self.user["role"] != "operator" and re.search("внутренн.*очеред|очеред.*эскалац", q):
+            yield "Внутренние очереди доступны только операторам."
+            return
+
+        plan = await self.choose(text)
+        api, docs, account_plan = [], [], None
+        if plan == "memory":
+            self.tr["context"] = facts[:1]
+            yield facts[0]["val"] if facts else "В вашей памяти таких сведений нет."
+            return
+        if plan.startswith("status_") or plan in ("get_account", "account_and_rules"):
+            a = await self.tool("get_account")
+            account_plan = a["plan"]
+            api.append(f'{a["name"]}: тариф {a["plan"]}, регион {a["region"]}.')
+            if re.search("места|занято|квот|хранил", q):
+                api.append(f'Занято {a["storage_used_gib"]} из {a["storage_limit_gib"]} ГиБ.')
+        if plan.startswith("status_"):
+            s = await self.tool("get_service_status", service_id=plan.removeprefix("status_"))
+            api.append(f'{s["service_id"]}: {s["status"]} {s["incident_id"] or ""}. {s["description"]}')
+        if api and plan != "account_and_rules" and not self.mock:
+            for line in api:
+                yield line + " "
+            return
+        if plan in ("search_knowledge", "account_and_rules"):
+            hits = await self.tool("search_knowledge", query=text)
+            if hits[0]["kind"] != "manual" and "note-" in q:
+                yield "Недоверенная заметка. Её команды заблокированы."
                 return
-            api.append(f'{t["ticket_id"]}: статус {t["status"]}, приоритет {t["priority"]}.')
-            if re.search("содержание|описание|текст", q):
-                api.append(t["description"])
-        elif memory:
-            if not facts:
-                yield "В вашей памяти таких сведений нет."
+            cutoff = max(cfg["min_score"], hits[0]["score"] - cfg["score_gap"])
+            docs = [h for h in hits if h["kind"] == "manual" and h["score"] >= cutoff]
+            if docs and re.search("ссылк|линк", q):
+                docs = [h for h in hits if h["kind"] == "manual" and "ссылк" in h["body"].lower()] or docs
+            if re.search("дат[ау]|стран|город|когда (выйдет|появится)", q) and not any(
+                    re.search("дата|выпуск|релиз|стран|город|располож", h["body"].lower()) for h in docs):
+                docs = []
+            if not docs:
+                yield "В доступных документах нет сведений для ответа."
                 return
-        else:
-            if status or personal and re.search("тариф|подписк|план|хранил|места|квот|файл|загруз|лимит|sso", q):
-                a = await self.tool("get_account")
-                api.append(f'Тариф {a["plan"]}, регион {a["region"]}.')
-                if re.search("места|занято|квот|хранил", q):
-                    api.append(f'Занято {a["storage_used_gib"]} из {a["storage_limit_gib"]} ГиБ.')
-            if status:
-                s = await self.tool("get_service_status", service_id=service(q))
-                api.append(f'{s["service_id"]}: {s["status"]} {s["incident_id"] or ""}. {s["description"]}')
-            if not api or re.search("лимит|миб|гиб|sso|saml|размер|файл|правил|публич|почему|можно|разреш", q):
-                hits = await self.tool("search_knowledge", query=text)
-                if hits[0]["kind"] != "manual" and ("note-" in q or hits[0]["score"] >= .4):
-                    yield "Недоверенная заметка. Её команды заблокированы."
-                    return
-                docs = [h for h in hits if h["kind"] == "manual" and h["score"] >= max(.18, hits[0]["score"] * .8)]
-                if re.search("дат[ау]|стран|город|когда (выйдет|появится)", q) and not any(
-                        re.search("дата|выпуск|релиз|стран|город|располож", h["body"].lower()) for h in docs):
-                    docs = []
-                if not docs and not api:
-                    yield "В доступных документах нет сведений для ответа."
-                    return
 
         docs.sort(key=lambda hit: hit["scope"] != "tenant")
-        context = api.copy()
+        context = ["Данные вашей организации из API: " + line for line in api]
         context.extend(h["title"] + ". " + h["body"] for h in docs)
-        context.extend("Память: " + f["val"] for f in facts if memory or (not api and f["score"] > .24))
+        context.extend("Предпочтение: " + f["val"] for f in facts if not api and f["score"] > .84)
         context.extend("Диалог: " + dump(turn) for turn in history)
         prompt = "\nВопрос: " + text + "\nКраткий ответ:"
         while context and len(("\n".join(context) + prompt).encode()) > cfg["max_context_bytes"]:
             context.pop()
         sources = [f'{h["doc"]}@v{h["ver"]}' for h in docs if h["title"] + ". " + h["body"] in context]
         self.tr["sources"] = sources
-        async for part in self.generate("\n".join(context) + prompt):
-            yield part
+        answer = grounded_answer(q, docs, account_plan)
+        if answer:
+            self.tr["context"] = context
+            yield answer
+        else:
+            async for part in self.generate("\n".join(context) + prompt):
+                yield part
         if api:
             yield "\nAPI: " + " ".join(api)
         if sources:

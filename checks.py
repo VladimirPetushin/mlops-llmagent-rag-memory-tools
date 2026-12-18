@@ -5,7 +5,7 @@ from pathlib import Path
 from bench import Server, cases, run_case
 from cli import ask, headers
 from common import dump, query, state, uid
-from engine import validate
+from engine import grounded_answer, validate
 from store import recall, remember, search, seed
 
 
@@ -25,9 +25,11 @@ def check():
             continue
         raise AssertionError(name)
     docs = cases("knowledge")
+    manual = {"scope": "public", "body": "Отключать TLS запрещено."}
+    assert grounded_answer("Нужно отключить TLS?", [manual], None) == manual["body"]
     seed(docs, ns)
     seed(docs, ns)
-    assert query("select count(*) n from chunks where idx=%s", ns)[0]["n"] == 22
+    assert query("select count(*) n from kb_chunks where idx=%s", ns)[0]["n"] == 22
     before = search(alice, "размер файла МиБ", "baseline", ns)[0]
     doc = next(d for d in docs if d["document_id"] == before["doc"] and d["status"] == "current")
     doc["version"] += 1

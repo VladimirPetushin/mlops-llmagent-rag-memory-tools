@@ -1,4 +1,6 @@
+import hashlib
 import json
+from urllib.request import urlretrieve
 import os
 import secrets
 import subprocess
@@ -24,6 +26,17 @@ if op in ("up", "test"):
         with open(".env", "x") as f:
             for key in keys:
                 print(key + "=" + secrets.token_hex(24), file=f)
+    root = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/"
+    Path("encoder").mkdir(exist_ok=True)
+    for name, sha in {
+        "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+        "onnx/model_quantized.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+    }.items():
+        path = Path("encoder") / Path(name).name
+        if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            urlretrieve(root + name, path)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                raise ValueError(f"Checksum mismatch: {path}")
     compose("build", "agent")
     compose("up", "-d", "agent", "domain")
     agent("store.py")
